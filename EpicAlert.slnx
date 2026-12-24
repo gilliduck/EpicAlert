@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/EpicAlert.App/EpicAlert.App.csproj" />
+    <Project Path="src/EpicAlert.Core/EpicAlert.Core.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/EpicAlert.Tests/EpicAlert.Tests.csproj" />
+  </Folder>
+</Solution>
