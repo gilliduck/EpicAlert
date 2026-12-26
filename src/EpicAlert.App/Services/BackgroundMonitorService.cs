@@ -20,7 +20,7 @@ public sealed class BackgroundMonitorService : IDisposable
 {
     private readonly IEpicStoreClient _storeClient;
     private readonly StateStore _stateStore;
-    private readonly ToastNotifier _toastNotifier;
+    private readonly PersistentAlertService _alertService;
     private readonly ImageCacheService _imageCache;
     private readonly FileLogger _logger;
 
@@ -31,7 +31,6 @@ public sealed class BackgroundMonitorService : IDisposable
 
     private Task? _loopTask;
     private AppSettings _settings;
-    private AppState _state;
     private EpicCatalogSnapshot? _lastSnapshot;
     private ScheduleDecision? _lastDecision;
     private DateTimeOffset? _lastCheckUtc;
@@ -52,18 +51,17 @@ public sealed class BackgroundMonitorService : IDisposable
     public BackgroundMonitorService(
         IEpicStoreClient storeClient,
         StateStore stateStore,
-        ToastNotifier toastNotifier,
+        PersistentAlertService alertService,
         ImageCacheService imageCache,
         FileLogger logger)
     {
         _storeClient = storeClient;
         _stateStore = stateStore;
-        _toastNotifier = toastNotifier;
+        _alertService = alertService;
         _imageCache = imageCache;
         _logger = logger;
 
         _settings = _stateStore.LoadSettings();
-        _state = _stateStore.LoadState();
         (_country, _locale) = EpicStoreClient.ResolveRegionAndLocale(_settings);
     }
 
@@ -159,38 +157,71 @@ public sealed class BackgroundMonitorService : IDisposable
                 .Select(o => o.NotificationKey)
                 .ToHashSet(StringComparer.Ordinal) ?? [];
 
-            var isFirstRun = _state.LastSuccessfulCheckUtc is null;
-            var newActiveOffers = StateStore.GetUnnotifiedActiveOffers(snapshot, _state);
+            var currentState = _stateStore.LoadState();
+            var isFirstRunPreview = currentState.LastSuccessfulCheckUtc is null;
+            var activeNonMystery = snapshot.ActiveOffers.Where(o => !o.IsMysteryPlaceholder).ToList();
+            var imagePaths = new Dictionary<string, string?>(StringComparer.Ordinal);
 
-            if (isFirstRun && !_settings.NotifyOnFirstRun)
+            if (!(isFirstRunPreview && !_settings.NotifyOnFirstRun))
             {
-                StateStore.MarkNotified(_state, newActiveOffers, nowUtc);
-                _logger.Info($"First run silent seed: recorded {newActiveOffers.Count} active offer(s).");
-            }
-            else if (newActiveOffers.Count > 0)
-            {
-                var notifiedSuccessfully = new List<FreeGameOffer>();
-                foreach (var offer in newActiveOffers)
+                foreach (var offer in activeNonMystery)
                 {
-                    try
+                    if (currentState.NotifiedOffers.ContainsKey(offer.NotificationKey))
                     {
-                        await _toastNotifier.ShowFreeGameToastAsync(offer, _locale, ct).ConfigureAwait(false);
-                        notifiedSuccessfully.Add(offer);
+                        continue;
                     }
-                    catch (Exception ex)
+
+                    var existingPending = currentState.PendingAlerts.FirstOrDefault(p =>
+                        string.Equals(p.NotificationKey, offer.NotificationKey, StringComparison.Ordinal));
+                    if (existingPending is not null &&
+                        !string.IsNullOrWhiteSpace(existingPending.LocalImagePath) &&
+                        File.Exists(existingPending.LocalImagePath))
                     {
-                        _logger.Error($"Failed to display toast for '{offer.Title}'.", ex);
+                        imagePaths[offer.NotificationKey] = existingPending.LocalImagePath;
+                        continue;
                     }
+
+                    var localImagePath = await _imageCache.GetOrDownloadImageAsync(offer.ImageUrl, offer.Id, ct)
+                        .ConfigureAwait(false);
+                    imagePaths[offer.NotificationKey] = localImagePath;
+                }
+            }
+
+            var addedCount = 0;
+            var seededCount = 0;
+            var wasFirstRunSilentSeed = false;
+            var prunedPending = 0;
+
+            _stateStore.UpdateState(state =>
+            {
+                prunedPending = StateStore.PruneExpiredPendingAlerts(state, nowUtc);
+                var isFirstRun = state.LastSuccessfulCheckUtc is null;
+                var newActiveOffers = StateStore.GetUnnotifiedActiveOffers(snapshot, state);
+
+                if (isFirstRun && !_settings.NotifyOnFirstRun)
+                {
+                    wasFirstRunSilentSeed = true;
+                    seededCount = newActiveOffers.Count;
+                    StateStore.MarkNotified(state, newActiveOffers, nowUtc);
+                }
+                else
+                {
+                    addedCount = StateStore.UpsertPendingAlerts(state, activeNonMystery, imagePaths, nowUtc);
                 }
 
-                if (notifiedSuccessfully.Count > 0)
-                {
-                    StateStore.MarkNotified(_state, notifiedSuccessfully, nowUtc);
-                }
+                state.LastSuccessfulCheckUtc = nowUtc;
+            });
+
+            if (wasFirstRunSilentSeed)
+            {
+                _logger.Info($"First run silent seed: recorded {seededCount} active offer(s).");
+            }
+            else if (addedCount > 0 || prunedPending > 0)
+            {
+                _logger.Info($"Alert queue updated: +{addedCount} new pending, -{prunedPending} expired.");
             }
 
-            _state.LastSuccessfulCheckUtc = nowUtc;
-            _stateStore.SaveState(_state);
+            _alertService.NotifyStateChanged();
 
             var currentNonMysteryKeys = snapshot.ActiveOffers
                 .Where(o => !o.IsMysteryPlaceholder)

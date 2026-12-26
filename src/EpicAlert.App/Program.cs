@@ -21,40 +21,41 @@ internal static class Program
             return RunCheckOnceCli();
         }
 
-        if (args.Any(a => string.Equals(a, "--verify-toast", StringComparison.OrdinalIgnoreCase)))
-        {
-            return RunVerifyToastCli();
-        }
-
         var stateStore = new StateStore();
         var logger = new FileLogger(stateStore.DataDirectory);
         var settings = stateStore.LoadSettings();
         var (_, locale) = EpicStoreClient.ResolveRegionAndLocale(settings);
         var iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "epicalert.ico");
 
-        using var httpClient = EpicStoreClient.CreateDefaultHttpClient();
-        var imageCache = new ImageCacheService(stateStore.DataDirectory, httpClient, logger);
-        using var toastNotifier = new ToastNotifier(imageCache, logger, locale);
-
         using var mutex = new Mutex(initiallyOwned: true, SingleInstanceMutexName, out var isFirstInstance);
         if (!isFirstInstance)
         {
-            // Still allow cold-start notification activation to be logged/handled if invoked while another instance exists.
-            toastNotifier.Initialize(iconPath);
             logger.Info("Second instance detected; exiting.");
             return 0;
         }
 
         ApplicationConfiguration.Initialize();
 
-        toastNotifier.Initialize(iconPath);
+        using var httpClient = EpicStoreClient.CreateDefaultHttpClient();
+        var imageCache = new ImageCacheService(stateStore.DataDirectory, httpClient, logger);
         var storeClient = new EpicStoreClient(httpClient);
-        using var monitor = new BackgroundMonitorService(storeClient, stateStore, toastNotifier, imageCache, logger);
+
+        BackgroundMonitorService? monitor = null;
+        using var alertService = new PersistentAlertService(
+            stateStore,
+            logger,
+            () => monitor?.Locale ?? locale,
+            iconPath);
+        monitor = new BackgroundMonitorService(storeClient, stateStore, alertService, imageCache, logger);
 
         logger.Info("EpicAlert started.");
         try
         {
-            Application.Run(new TrayApplicationContext(monitor, toastNotifier, stateStore, logger, iconPath));
+            using (monitor)
+            {
+                Application.Run(new TrayApplicationContext(monitor, alertService, stateStore, logger, iconPath));
+            }
+
             logger.Info("EpicAlert exited cleanly.");
             return 0;
         }
@@ -118,33 +119,6 @@ internal static class Program
         {
             Console.Error.WriteLine($"ERROR: {ex.Message}");
             logger.Error("Check-once failed.", ex);
-            return 1;
-        }
-    }
-
-    private static int RunVerifyToastCli()
-    {
-        AttachConsole(AttachParentProcess);
-
-        try
-        {
-            var stateStore = new StateStore();
-            var logger = new FileLogger(stateStore.DataDirectory);
-            var settings = stateStore.LoadSettings();
-            var (_, locale) = EpicStoreClient.ResolveRegionAndLocale(settings);
-            var iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "epicalert.ico");
-
-            using var httpClient = EpicStoreClient.CreateDefaultHttpClient();
-            var imageCache = new ImageCacheService(stateStore.DataDirectory, httpClient, logger);
-            using var toastNotifier = new ToastNotifier(imageCache, logger, locale);
-
-            var ok = toastNotifier.Initialize(iconPath);
-            Console.WriteLine($"AppNotificationManager.Register OK: {ok}");
-            return ok ? 0 : 1;
-        }
-        catch (Exception ex)
-        {
-            Console.Error.WriteLine($"VERIFY ERROR: {ex}");
             return 1;
         }
     }
